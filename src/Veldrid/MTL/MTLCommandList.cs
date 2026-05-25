@@ -20,17 +20,40 @@ namespace Veldrid.MTL
         private readonly Lock submittedCommandsLock = new Lock();
         private readonly CommandBufferUsageList<MtlFence> completionFences = new CommandBufferUsageList<MtlFence>();
 
-        private readonly Dictionary<UIntPtr, DeviceBufferRange> boundVertexBuffers = new Dictionary<UIntPtr, DeviceBufferRange>();
-        private readonly Dictionary<UIntPtr, DeviceBufferRange> boundFragmentBuffers = new Dictionary<UIntPtr, DeviceBufferRange>();
-        private readonly Dictionary<UIntPtr, DeviceBufferRange> boundComputeBuffers = new Dictionary<UIntPtr, DeviceBufferRange>();
+        // ── Binding state cache: arrays indexed by slot for O(1) lookup ──────────
+        // Metal maximum: 31 buffer slots, 128 texture/sampler slots per stage.
+        // Practical Veldrid maximum is much lower; 64 covers all realistic cases.
+        private const int MaxBoundBufferSlots = 64;
+        private const int MaxBoundTextureSlots = 64;
+        private const int MaxBoundSamplerSlots = 64;
 
-        private readonly Dictionary<UIntPtr, MTLTexture> boundVertexTextures = new Dictionary<UIntPtr, MTLTexture>();
-        private readonly Dictionary<UIntPtr, MTLTexture> boundFragmentTextures = new Dictionary<UIntPtr, MTLTexture>();
-        private readonly Dictionary<UIntPtr, MTLTexture> boundComputeTextures = new Dictionary<UIntPtr, MTLTexture>();
+        // Buffers: track the DeviceBufferRange bound at each slot per stage.
+        // A generation counter invalidates all slots on encoder reset (O(1) clear).
+        private uint bufferBindGeneration;
+        private readonly DeviceBufferRange[] boundVertexBufferSlots = new DeviceBufferRange[MaxBoundBufferSlots];
+        private readonly uint[] boundVertexBufferGen = new uint[MaxBoundBufferSlots];
+        private readonly DeviceBufferRange[] boundFragmentBufferSlots = new DeviceBufferRange[MaxBoundBufferSlots];
+        private readonly uint[] boundFragmentBufferGen = new uint[MaxBoundBufferSlots];
+        private readonly DeviceBufferRange[] boundComputeBufferSlots = new DeviceBufferRange[MaxBoundBufferSlots];
+        private readonly uint[] boundComputeBufferGen = new uint[MaxBoundBufferSlots];
 
-        private readonly Dictionary<UIntPtr, MTLSamplerState> boundVertexSamplers = new Dictionary<UIntPtr, MTLSamplerState>();
-        private readonly Dictionary<UIntPtr, MTLSamplerState> boundFragmentSamplers = new Dictionary<UIntPtr, MTLSamplerState>();
-        private readonly Dictionary<UIntPtr, MTLSamplerState> boundComputeSamplers = new Dictionary<UIntPtr, MTLSamplerState>();
+        // Textures: track native pointer at each slot per stage.
+        private uint textureBindGeneration;
+        private readonly IntPtr[] boundVertexTextureSlots = new IntPtr[MaxBoundTextureSlots];
+        private readonly uint[] boundVertexTextureGen = new uint[MaxBoundTextureSlots];
+        private readonly IntPtr[] boundFragmentTextureSlots = new IntPtr[MaxBoundTextureSlots];
+        private readonly uint[] boundFragmentTextureGen = new uint[MaxBoundTextureSlots];
+        private readonly IntPtr[] boundComputeTextureSlots = new IntPtr[MaxBoundTextureSlots];
+        private readonly uint[] boundComputeTextureGen = new uint[MaxBoundTextureSlots];
+
+        // Samplers: track native pointer at each slot per stage.
+        private uint samplerBindGeneration;
+        private readonly IntPtr[] boundVertexSamplerSlots = new IntPtr[MaxBoundSamplerSlots];
+        private readonly uint[] boundVertexSamplerGen = new uint[MaxBoundSamplerSlots];
+        private readonly IntPtr[] boundFragmentSamplerSlots = new IntPtr[MaxBoundSamplerSlots];
+        private readonly uint[] boundFragmentSamplerGen = new uint[MaxBoundSamplerSlots];
+        private readonly IntPtr[] boundComputeSamplerSlots = new IntPtr[MaxBoundSamplerSlots];
+        private readonly uint[] boundComputeSamplerGen = new uint[MaxBoundSamplerSlots];
 
         private bool renderEncoderActive => !rce.IsNull;
         private bool blitEncoderActive => !bce.IsNull;
@@ -893,47 +916,74 @@ namespace Veldrid.MTL
 
             if (stages == ShaderStages.Compute)
             {
-                UIntPtr index = slot + baseBuffer;
+                int index = (int)(slot + baseBuffer);
+                uint gen = bufferBindGeneration;
 
-                if (!boundComputeBuffers.TryGetValue(index, out var boundBuffer) || !range.Equals(boundBuffer))
+                if (index < MaxBoundBufferSlots
+                    && boundComputeBufferGen[index] == gen
+                    && boundComputeBufferSlots[index].Equals(range))
+                    return;
+
+                cce.setBuffer(mtlBuffer.DeviceBuffer, range.Offset, slot + baseBuffer);
+
+                if (index < MaxBoundBufferSlots)
                 {
-                    cce.setBuffer(mtlBuffer.DeviceBuffer, range.Offset, slot + baseBuffer);
-                    boundComputeBuffers[index] = range;
+                    boundComputeBufferSlots[index] = range;
+                    boundComputeBufferGen[index] = gen;
                 }
             }
             else
             {
                 if ((stages & ShaderStages.Vertex) == ShaderStages.Vertex)
                 {
-                    UIntPtr index = graphicsPipeline.ResourceBindingModel == ResourceBindingModel.Improved
+                    UIntPtr mtlIndex = graphicsPipeline.ResourceBindingModel == ResourceBindingModel.Improved
                         ? slot + baseBuffer
                         : slot + vertexBufferCount + baseBuffer;
+                    int index = (int)(uint)mtlIndex;
+                    uint gen = bufferBindGeneration;
 
-                    if (!boundVertexBuffers.TryGetValue(index, out var boundBuffer) || boundBuffer.Buffer != range.Buffer)
+                    bool cached = index < MaxBoundBufferSlots
+                        && boundVertexBufferGen[index] == gen;
+
+                    if (!cached || boundVertexBufferSlots[index].Buffer != range.Buffer)
                     {
-                        rce.setVertexBuffer(mtlBuffer.DeviceBuffer, range.Offset, index);
-                        boundVertexBuffers[index] = range;
+                        rce.setVertexBuffer(mtlBuffer.DeviceBuffer, range.Offset, mtlIndex);
+                        if (index < MaxBoundBufferSlots)
+                        {
+                            boundVertexBufferSlots[index] = range;
+                            boundVertexBufferGen[index] = gen;
+                        }
                     }
-                    else if (!range.Equals(boundBuffer))
+                    else if (!range.Equals(boundVertexBufferSlots[index]))
                     {
-                        rce.setVertexBufferOffset(range.Offset, index);
-                        boundVertexBuffers[index] = range;
+                        rce.setVertexBufferOffset(range.Offset, mtlIndex);
+                        if (index < MaxBoundBufferSlots)
+                            boundVertexBufferSlots[index] = range;
                     }
                 }
 
                 if ((stages & ShaderStages.Fragment) == ShaderStages.Fragment)
                 {
-                    UIntPtr index = slot + baseBuffer;
+                    int index = (int)(slot + baseBuffer);
+                    uint gen = bufferBindGeneration;
 
-                    if (!boundFragmentBuffers.TryGetValue(index, out var boundBuffer) || boundBuffer.Buffer != range.Buffer)
+                    bool cached = index < MaxBoundBufferSlots
+                        && boundFragmentBufferGen[index] == gen;
+
+                    if (!cached || boundFragmentBufferSlots[index].Buffer != range.Buffer)
                     {
                         rce.setFragmentBuffer(mtlBuffer.DeviceBuffer, range.Offset, slot + baseBuffer);
-                        boundFragmentBuffers[index] = range;
+                        if (index < MaxBoundBufferSlots)
+                        {
+                            boundFragmentBufferSlots[index] = range;
+                            boundFragmentBufferGen[index] = gen;
+                        }
                     }
-                    else if (!range.Equals(boundBuffer))
+                    else if (!range.Equals(boundFragmentBufferSlots[index]))
                     {
                         rce.setFragmentBufferOffset(range.Offset, slot + baseBuffer);
-                        boundFragmentBuffers[index] = range;
+                        if (index < MaxBoundBufferSlots)
+                            boundFragmentBufferSlots[index] = range;
                     }
                 }
             }
@@ -941,51 +991,105 @@ namespace Veldrid.MTL
 
         private void bindTexture(MtlTextureView mtlTexView, uint baseTexture, uint slot, ShaderStages stages)
         {
-            UIntPtr index = slot + baseTexture;
+            int index = (int)(slot + baseTexture);
+            IntPtr nativePtr = mtlTexView.TargetDeviceTexture.NativePtr;
+            uint gen = textureBindGeneration;
 
-            if (stages == ShaderStages.Compute && (!boundComputeTextures.TryGetValue(index, out var computeTexture) || computeTexture.NativePtr != mtlTexView.TargetDeviceTexture.NativePtr))
+            if (stages == ShaderStages.Compute)
             {
-                cce.setTexture(mtlTexView.TargetDeviceTexture, index);
-                boundComputeTextures[index] = mtlTexView.TargetDeviceTexture;
+                if (index >= MaxBoundTextureSlots
+                    || boundComputeTextureGen[index] != gen
+                    || boundComputeTextureSlots[index] != nativePtr)
+                {
+                    cce.setTexture(mtlTexView.TargetDeviceTexture, (UIntPtr)(slot + baseTexture));
+                    if (index < MaxBoundTextureSlots)
+                    {
+                        boundComputeTextureSlots[index] = nativePtr;
+                        boundComputeTextureGen[index] = gen;
+                    }
+                }
             }
 
-            if ((stages & ShaderStages.Vertex) == ShaderStages.Vertex
-                && (!boundVertexTextures.TryGetValue(index, out var vertexTexture) || vertexTexture.NativePtr != mtlTexView.TargetDeviceTexture.NativePtr))
+            if ((stages & ShaderStages.Vertex) == ShaderStages.Vertex)
             {
-                rce.setVertexTexture(mtlTexView.TargetDeviceTexture, index);
-                boundVertexTextures[index] = mtlTexView.TargetDeviceTexture;
+                if (index >= MaxBoundTextureSlots
+                    || boundVertexTextureGen[index] != gen
+                    || boundVertexTextureSlots[index] != nativePtr)
+                {
+                    rce.setVertexTexture(mtlTexView.TargetDeviceTexture, (UIntPtr)(slot + baseTexture));
+                    if (index < MaxBoundTextureSlots)
+                    {
+                        boundVertexTextureSlots[index] = nativePtr;
+                        boundVertexTextureGen[index] = gen;
+                    }
+                }
             }
 
-            if ((stages & ShaderStages.Fragment) == ShaderStages.Fragment
-                && (!boundFragmentTextures.TryGetValue(index, out var fragmentTexture) || fragmentTexture.NativePtr != mtlTexView.TargetDeviceTexture.NativePtr))
+            if ((stages & ShaderStages.Fragment) == ShaderStages.Fragment)
             {
-                rce.setFragmentTexture(mtlTexView.TargetDeviceTexture, index);
-                boundFragmentTextures[index] = mtlTexView.TargetDeviceTexture;
+                if (index >= MaxBoundTextureSlots
+                    || boundFragmentTextureGen[index] != gen
+                    || boundFragmentTextureSlots[index] != nativePtr)
+                {
+                    rce.setFragmentTexture(mtlTexView.TargetDeviceTexture, (UIntPtr)(slot + baseTexture));
+                    if (index < MaxBoundTextureSlots)
+                    {
+                        boundFragmentTextureSlots[index] = nativePtr;
+                        boundFragmentTextureGen[index] = gen;
+                    }
+                }
             }
         }
 
         private void bindSampler(MtlSampler mtlSampler, uint baseSampler, uint slot, ShaderStages stages)
         {
-            UIntPtr index = slot + baseSampler;
+            int index = (int)(slot + baseSampler);
+            IntPtr nativePtr = mtlSampler.DeviceSampler.NativePtr;
+            uint gen = samplerBindGeneration;
 
-            if (stages == ShaderStages.Compute && (!boundComputeSamplers.TryGetValue(index, out var computeSampler) || computeSampler.NativePtr != mtlSampler.DeviceSampler.NativePtr))
+            if (stages == ShaderStages.Compute)
             {
-                cce.setSamplerState(mtlSampler.DeviceSampler, index);
-                boundComputeSamplers[index] = mtlSampler.DeviceSampler;
+                if (index >= MaxBoundSamplerSlots
+                    || boundComputeSamplerGen[index] != gen
+                    || boundComputeSamplerSlots[index] != nativePtr)
+                {
+                    cce.setSamplerState(mtlSampler.DeviceSampler, (UIntPtr)(slot + baseSampler));
+                    if (index < MaxBoundSamplerSlots)
+                    {
+                        boundComputeSamplerSlots[index] = nativePtr;
+                        boundComputeSamplerGen[index] = gen;
+                    }
+                }
             }
 
-            if ((stages & ShaderStages.Vertex) == ShaderStages.Vertex
-                && (!boundVertexSamplers.TryGetValue(index, out var vertexSampler) || vertexSampler.NativePtr != mtlSampler.DeviceSampler.NativePtr))
+            if ((stages & ShaderStages.Vertex) == ShaderStages.Vertex)
             {
-                rce.setVertexSamplerState(mtlSampler.DeviceSampler, index);
-                boundVertexSamplers[index] = mtlSampler.DeviceSampler;
+                if (index >= MaxBoundSamplerSlots
+                    || boundVertexSamplerGen[index] != gen
+                    || boundVertexSamplerSlots[index] != nativePtr)
+                {
+                    rce.setVertexSamplerState(mtlSampler.DeviceSampler, (UIntPtr)(slot + baseSampler));
+                    if (index < MaxBoundSamplerSlots)
+                    {
+                        boundVertexSamplerSlots[index] = nativePtr;
+                        boundVertexSamplerGen[index] = gen;
+                    }
+                }
             }
 
-            if ((stages & ShaderStages.Fragment) == ShaderStages.Fragment
-                && (!boundFragmentSamplers.TryGetValue(index, out var fragmentSampler) || fragmentSampler.NativePtr != mtlSampler.DeviceSampler.NativePtr))
+            if ((stages & ShaderStages.Fragment) == ShaderStages.Fragment)
             {
-                rce.setFragmentSamplerState(mtlSampler.DeviceSampler, index);
-                boundFragmentSamplers[index] = mtlSampler.DeviceSampler;
+                if (index >= MaxBoundSamplerSlots
+                    || boundFragmentSamplerGen[index] != gen
+                    || boundFragmentSamplerSlots[index] != nativePtr)
+                {
+                    rce.setFragmentSamplerState(mtlSampler.DeviceSampler, (UIntPtr)(slot + baseSampler));
+                    if (index < MaxBoundSamplerSlots)
+                    {
+                        boundFragmentSamplerSlots[index] = nativePtr;
+                        boundFragmentSamplerGen[index] = gen;
+                    }
+                }
             }
         }
 
@@ -1078,12 +1182,13 @@ namespace Veldrid.MTL
             rce = default;
 
             lastGraphicsPipeline = null;
-            boundVertexBuffers.Clear();
-            boundVertexTextures.Clear();
-            boundVertexSamplers.Clear();
-            boundFragmentBuffers.Clear();
-            boundFragmentTextures.Clear();
-            boundFragmentSamplers.Clear();
+
+            // Invalidate all graphics binding caches via generation bump — O(1) instead
+            // of clearing 6 dictionaries (O(n) with allocation churn).
+            bufferBindGeneration++;
+            textureBindGeneration++;
+            samplerBindGeneration++;
+
             Util.ClearArray(graphicsResourceSetsActive);
             Util.ClearArray(vertexBuffersActive);
             Util.ClearArray(vbOffsetsActive);
@@ -1151,9 +1256,10 @@ namespace Veldrid.MTL
                 ObjectiveCRuntime.release(cce.NativePtr);
                 cce = default;
 
-                boundComputeBuffers.Clear();
-                boundComputeTextures.Clear();
-                boundComputeSamplers.Clear();
+                // Invalidate compute binding caches via generation bump — O(1).
+                bufferBindGeneration++;
+                textureBindGeneration++;
+                samplerBindGeneration++;
                 lastComputePipeline = null;
 
                 Util.ClearArray(computeResourceSetsActive);

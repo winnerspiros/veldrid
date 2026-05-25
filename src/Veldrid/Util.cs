@@ -7,6 +7,7 @@ namespace Veldrid
 {
     internal static class Util
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static uint Clamp(uint value, uint min, uint max)
         {
             if (value <= min)
@@ -51,21 +52,18 @@ namespace Veldrid
             }
             else
             {
+                // Pre-compute base pointers outside the loop to minimize per-row arithmetic.
+                byte* dstBase = (byte*)dst + dstDepthPitch * dstZ + dstRowPitch * compressedDstY + blockSizeInBytes * compressedDstX;
+                byte* srcBase = (byte*)src + srcDepthPitch * srcZ + srcRowPitch * compressedSrcY + blockSizeInBytes * compressedSrcX;
+
                 for (uint zz = 0; zz < depth; zz++)
                 {
+                    byte* dstSlice = dstBase + dstDepthPitch * zz;
+                    byte* srcSlice = srcBase + srcDepthPitch * zz;
+
                     for (uint yy = 0; yy < numRows; yy++)
                     {
-                        byte* rowCopyDst = (byte*)dst
-                                           + dstDepthPitch * (zz + dstZ)
-                                           + dstRowPitch * (yy + compressedDstY)
-                                           + blockSizeInBytes * compressedDstX;
-
-                        byte* rowCopySrc = (byte*)src
-                                           + srcDepthPitch * (zz + srcZ)
-                                           + srcRowPitch * (yy + compressedSrcY)
-                                           + blockSizeInBytes * compressedSrcX;
-
-                        Unsafe.CopyBlock(rowCopyDst, rowCopySrc, rowSize);
+                        Unsafe.CopyBlock(dstSlice + dstRowPitch * yy, srcSlice + srcRowPitch * yy, rowSize);
                     }
                 }
             }
@@ -182,6 +180,7 @@ namespace Veldrid
             mipLevel = subresource - arrayLayer * tex.MipLevels;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void GetMipDimensions(Texture tex, uint mipLevel, out uint width, out uint height, out uint depth)
         {
             width = GetDimension(tex.Width, mipLevel);
@@ -189,12 +188,10 @@ namespace Veldrid
             depth = GetDimension(tex.Depth, mipLevel);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static uint GetDimension(uint largestLevelDimension, uint mipLevel)
         {
-            uint ret = largestLevelDimension;
-            for (uint i = 0; i < mipLevel; i++) ret /= 2;
-
-            return Math.Max(1, ret);
+            return Math.Max(1u, largestLevelDimension >> (int)mipLevel);
         }
 
         internal static ulong ComputeSubresourceOffset(Texture tex, uint mipLevel, uint arrayLayer)

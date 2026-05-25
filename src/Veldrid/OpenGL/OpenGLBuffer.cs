@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+﻿using System;
+using System.Diagnostics;
 using Veldrid.OpenGLBindings;
 using static Veldrid.OpenGLBindings.OpenGLNative;
 using static Veldrid.OpenGL.OpenGLUtil;
@@ -11,6 +12,15 @@ namespace Veldrid.OpenGL
         public override BufferUsage Usage { get; }
 
         public uint Buffer => buffer;
+
+        /// <summary>
+        ///     Non-null when the buffer is persistently mapped (GL_ARB_buffer_storage +
+        ///     GL_MAP_PERSISTENT_BIT). Writes bypass Map/Unmap entirely.
+        /// </summary>
+        public byte* PersistentMappedPtr => persistentMappedPtr;
+
+        /// <summary>True when the buffer was created with glBufferStorage + persistent mapping.</summary>
+        public bool IsPersistentMapped => persistentMappedPtr != null;
 
         public override bool IsDisposed => disposeRequested;
 
@@ -29,6 +39,7 @@ namespace Veldrid.OpenGL
         private uint buffer;
         private readonly bool dynamic;
         private bool disposeRequested;
+        private byte* persistentMappedPtr;
 
         private string name;
         private bool nameChanged;
@@ -69,6 +80,8 @@ namespace Veldrid.OpenGL
         {
             Debug.Assert(!Created);
 
+            bool usePersistent = dynamic && gd.Extensions.BufferStorage;
+
             if (gd.Extensions.ArbDirectStateAccess)
             {
                 uint b;
@@ -77,12 +90,34 @@ namespace Veldrid.OpenGL
 
                 buffer = b;
 
-                glNamedBufferData(
-                    buffer,
-                    SizeInBytes,
-                    null,
-                    dynamic ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
-                CheckLastError();
+                if (usePersistent)
+                {
+                    // Use immutable storage with persistent + coherent mapping.
+                    // This allows the buffer to stay mapped for its entire lifetime,
+                    // eliminating per-frame glMapBufferRange/glUnmapBuffer overhead.
+                    var flags = BufferStorageFlags.MapWrite
+                              | BufferStorageFlags.MapPersistent
+                              | BufferStorageFlags.MapCoherent
+                              | BufferStorageFlags.DynamicStorage;
+                    glNamedBufferStorage(buffer, SizeInBytes, null, flags);
+                    CheckLastError();
+
+                    persistentMappedPtr = (byte*)glMapNamedBufferRange(
+                        buffer,
+                        IntPtr.Zero,
+                        SizeInBytes,
+                        BufferAccessMask.Write | BufferAccessMask.Persistent | BufferAccessMask.Coherent);
+                    CheckLastError();
+                }
+                else
+                {
+                    glNamedBufferData(
+                        buffer,
+                        SizeInBytes,
+                        null,
+                        dynamic ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
+                    CheckLastError();
+                }
             }
             else
             {
@@ -92,12 +127,31 @@ namespace Veldrid.OpenGL
                 glBindBuffer(BufferTarget.CopyReadBuffer, buffer);
                 CheckLastError();
 
-                glBufferData(
-                    BufferTarget.CopyReadBuffer,
-                    SizeInBytes,
-                    null,
-                    dynamic ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
-                CheckLastError();
+                if (usePersistent)
+                {
+                    var flags = BufferStorageFlags.MapWrite
+                              | BufferStorageFlags.MapPersistent
+                              | BufferStorageFlags.MapCoherent
+                              | BufferStorageFlags.DynamicStorage;
+                    glBufferStorage(BufferTarget.CopyReadBuffer, SizeInBytes, null, flags);
+                    CheckLastError();
+
+                    persistentMappedPtr = (byte*)glMapBufferRange(
+                        BufferTarget.CopyReadBuffer,
+                        IntPtr.Zero,
+                        (IntPtr)SizeInBytes,
+                        BufferAccessMask.Write | BufferAccessMask.Persistent | BufferAccessMask.Coherent);
+                    CheckLastError();
+                }
+                else
+                {
+                    glBufferData(
+                        BufferTarget.CopyReadBuffer,
+                        SizeInBytes,
+                        null,
+                        dynamic ? BufferUsageHint.DynamicDraw : BufferUsageHint.StaticDraw);
+                    CheckLastError();
+                }
             }
 
             Created = true;
@@ -105,6 +159,8 @@ namespace Veldrid.OpenGL
 
         public void DestroyGLResources()
         {
+            // Persistent mapping is automatically unmapped on buffer deletion.
+            persistentMappedPtr = null;
             uint b = buffer;
             glDeleteBuffers(1, ref b);
             CheckLastError();

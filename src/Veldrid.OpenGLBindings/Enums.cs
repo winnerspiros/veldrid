@@ -1903,6 +1903,21 @@ namespace Veldrid.OpenGLBindings
         Coherent = 0x0080,
     }
 
+    /// <summary>
+    ///     Flags for <c>glBufferStorage</c> / <c>glNamedBufferStorage</c>.
+    ///     Compatible with <see cref="BufferAccessMask"/> but also includes storage-specific bits.
+    /// </summary>
+    [Flags]
+    public enum BufferStorageFlags : uint
+    {
+        MapRead = 0x0001,
+        MapWrite = 0x0002,
+        MapPersistent = 0x0040,
+        MapCoherent = 0x0080,
+        DynamicStorage = 0x0100,
+        ClientStorage = 0x0200,
+    }
+
     public enum StencilFunction
     {
         Never = 0x0200,
