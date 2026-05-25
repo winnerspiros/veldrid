@@ -1549,21 +1549,31 @@ namespace Veldrid.OpenGL
                         {
                             buffer.EnsureResourcesCreated();
                             void* mappedPtr;
-                            var accessMask = OpenGLFormats.VdToGLMapMode(mode);
 
-                            if (gd.Extensions.ArbDirectStateAccess)
-                            {
-                                mappedPtr = glMapNamedBufferRange(buffer.Buffer, IntPtr.Zero, buffer.SizeInBytes, accessMask);
-                                CheckLastError();
+                                if (buffer.IsPersistentMapped)
+                                {
+                                    // Persistent-mapped buffer: return the existing pointer directly.
+                                    // No GL calls needed — the buffer is always mapped.
+                                    mappedPtr = buffer.PersistentMappedPtr;
                             }
                             else
                             {
-                                glBindBuffer(BufferTarget.CopyWriteBuffer, buffer.Buffer);
-                                CheckLastError();
+                                    var accessMask = OpenGLFormats.VdToGLMapMode(mode);
 
-                                mappedPtr = glMapBufferRange(BufferTarget.CopyWriteBuffer, IntPtr.Zero, (IntPtr)buffer.SizeInBytes, accessMask);
-                                CheckLastError();
-                            }
+                                    if (gd.Extensions.ArbDirectStateAccess)
+                                    {
+                                        mappedPtr = glMapNamedBufferRange(buffer.Buffer, IntPtr.Zero, buffer.SizeInBytes, accessMask);
+                                        CheckLastError();
+                                    }
+                                    else
+                                    {
+                                        glBindBuffer(BufferTarget.CopyWriteBuffer, buffer.Buffer);
+                                        CheckLastError();
+
+                                        mappedPtr = glMapBufferRange(BufferTarget.CopyWriteBuffer, IntPtr.Zero, (IntPtr)buffer.SizeInBytes, accessMask);
+                                        CheckLastError();
+                                    }
+                                }
 
                             var info = new MappedResourceInfoWithStaging
                             {
@@ -1804,20 +1814,24 @@ namespace Veldrid.OpenGL
                     {
                         if (resource is OpenGLBuffer buffer)
                         {
-                            if (gd.Extensions.ArbDirectStateAccess)
-                            {
-                                glUnmapNamedBuffer(buffer.Buffer);
-                                CheckLastError();
-                            }
-                            else
-                            {
-                                glBindBuffer(BufferTarget.CopyWriteBuffer, buffer.Buffer);
-                                CheckLastError();
+                                // Persistent-mapped buffers are never unmapped; skip GL calls.
+                                if (!buffer.IsPersistentMapped)
+                                {
+                                    if (gd.Extensions.ArbDirectStateAccess)
+                                    {
+                                        glUnmapNamedBuffer(buffer.Buffer);
+                                        CheckLastError();
+                                    }
+                                    else
+                                    {
+                                        glBindBuffer(BufferTarget.CopyWriteBuffer, buffer.Buffer);
+                                        CheckLastError();
 
-                                glUnmapBuffer(BufferTarget.CopyWriteBuffer);
-                                CheckLastError();
+                                        glUnmapBuffer(BufferTarget.CopyWriteBuffer);
+                                        CheckLastError();
+                                    }
+                                }
                             }
-                        }
                         else
                         {
                             var texture = Util.AssertSubtype<IMappableResource, OpenGLTexture>(resource);

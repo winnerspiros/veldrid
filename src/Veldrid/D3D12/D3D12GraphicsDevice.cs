@@ -79,6 +79,14 @@ namespace Veldrid.D3D12
         private readonly Lock stagingResourcesLock = new Lock();
         private readonly List<D3D12Buffer> availableStagingBuffers = new List<D3D12Buffer>();
 
+        // Deferred disposal: resources that are in-flight on the GPU and can be recycled/disposed
+        // once their associated fence value has been reached. This eliminates CPU→GPU sync stalls
+        // that previously occurred in executeBufferCopy and UpdateTextureCore.
+        private readonly Lock deferredDisposalLock = new Lock();
+        private readonly List<(ulong fenceValue, IDisposable resource)> deferredDisposals = new();
+        private readonly List<(ulong fenceValue, D3D12Buffer buffer)> deferredStagingReturns = new();
+        private readonly List<(ulong fenceValue, ID3D12CommandAllocator allocator)> deferredAllocatorReturns = new();
+
         private readonly bool isDebugEnabled;
 
         // Hardware capability flags detected at device creation.
@@ -463,12 +471,18 @@ namespace Veldrid.D3D12
                     frameFenceEvent.WaitOne();
                 }
             }
+
+            // All GPU work is done — reclaim all deferred resources.
+            reclaimDeferredResources();
         }
 
         private protected override void WaitForNextFrameReadyCore()
         {
-            // With flip-model swapchains, we rely on the frame latency waitable object
-            // if available; otherwise, this is a no-op.
+            // Reclaim deferred resources each frame to keep memory bounded.
+            reclaimDeferredResources();
+
+            // With flip-model swapchains, frame pacing is handled by the DXGI
+            // frame latency waitable object (if available in the swapchain).
         }
 
         private protected override unsafe void UpdateBufferCore(DeviceBuffer buffer, uint bufferOffsetInBytes, IntPtr source, uint sizeInBytes)
@@ -504,11 +518,15 @@ namespace Veldrid.D3D12
                 var staging = getFreeStagingBuffer(sizeInBytes, BufferUsage.Dynamic);
                 UpdateBuffer(staging, 0, source, sizeInBytes);
 
-                // For now, use an immediate copy approach with a temporary command list.
+                // Non-blocking copy — staging buffer returned when GPU finishes.
                 executeBufferCopy(staging, d3dBuffer, sizeInBytes, bufferOffsetInBytes);
 
-                lock (stagingResourcesLock)
-                    availableStagingBuffers.Add(staging);
+                // Reclaim any previously deferred resources that have completed.
+                reclaimDeferredResources();
+
+                // Defer staging buffer return until after the copy completes on GPU.
+                lock (deferredDisposalLock)
+                    deferredStagingReturns.Add((Volatile.Read(ref frameFenceValue), staging));
             }
         }
 
@@ -598,18 +616,19 @@ namespace Veldrid.D3D12
             tempCmdList.Close();
             commandQueue.ExecuteCommandList(tempCmdList);
 
-            // Wait for the copy to complete.
+            // Non-blocking: defer cleanup to when the GPU has finished the copy.
             ulong fenceValue = Interlocked.Increment(ref frameFenceValue);
             commandQueue.Signal(frameFence, fenceValue);
-            if (frameFence.CompletedValue < fenceValue)
+
+            lock (deferredDisposalLock)
             {
-                frameFence.SetEventOnCompletion(fenceValue, frameFenceEvent);
-                frameFenceEvent.WaitOne();
+                deferredAllocatorReturns.Add((fenceValue, tempAllocator));
+                deferredDisposals.Add((fenceValue, tempCmdList));
+                deferredDisposals.Add((fenceValue, uploadBuffer));
             }
 
-            commandAllocatorPool.ReturnAllocator(fenceValue, tempAllocator);
-            tempCmdList.Dispose();
-            uploadBuffer.Dispose();
+            // Reclaim completed resources to prevent unbounded growth.
+            reclaimDeferredResources();
         }
 
         private protected override bool GetPixelFormatSupportCore(
@@ -722,23 +741,68 @@ namespace Veldrid.D3D12
             tempCmdList.CopyBufferRegion(destination.Resource, dstOffset, source.Resource, 0, sizeInBytes);
             tempCmdList.Close();
 
+            ulong fenceValue;
             lock (commandQueueLock)
             {
                 commandQueue.ExecuteCommandList(tempCmdList);
 
-                ulong fenceValue = Interlocked.Increment(ref frameFenceValue);
+                fenceValue = Interlocked.Increment(ref frameFenceValue);
                 commandQueue.Signal(frameFence, fenceValue);
-
-                if (frameFence.CompletedValue < fenceValue)
-                {
-                    frameFence.SetEventOnCompletion(fenceValue, frameFenceEvent);
-                    frameFenceEvent.WaitOne();
-                }
-
-                commandAllocatorPool.ReturnAllocator(fenceValue, tempAllocator);
             }
 
-            tempCmdList.Dispose();
+            // Defer cleanup instead of blocking the CPU.
+            // The allocator and command list will be recycled once the GPU catches up.
+            lock (deferredDisposalLock)
+            {
+                deferredAllocatorReturns.Add((fenceValue, tempAllocator));
+                deferredDisposals.Add((fenceValue, tempCmdList));
+            }
+        }
+
+        /// <summary>
+        ///     Reclaims deferred resources whose fence values have been reached by the GPU.
+        ///     Called from WaitForIdle and submit paths to prevent unbounded growth.
+        /// </summary>
+        private void reclaimDeferredResources()
+        {
+            ulong completed = frameFence.CompletedValue;
+
+            lock (deferredDisposalLock)
+            {
+                for (int i = deferredDisposals.Count - 1; i >= 0; i--)
+                {
+                    if (deferredDisposals[i].fenceValue <= completed)
+                    {
+                        deferredDisposals[i].resource.Dispose();
+                        int last = deferredDisposals.Count - 1;
+                        if (i < last) deferredDisposals[i] = deferredDisposals[last];
+                        deferredDisposals.RemoveAt(last);
+                    }
+                }
+
+                for (int i = deferredStagingReturns.Count - 1; i >= 0; i--)
+                {
+                    if (deferredStagingReturns[i].fenceValue <= completed)
+                    {
+                        lock (stagingResourcesLock)
+                            availableStagingBuffers.Add(deferredStagingReturns[i].buffer);
+                        int last = deferredStagingReturns.Count - 1;
+                        if (i < last) deferredStagingReturns[i] = deferredStagingReturns[last];
+                        deferredStagingReturns.RemoveAt(last);
+                    }
+                }
+
+                for (int i = deferredAllocatorReturns.Count - 1; i >= 0; i--)
+                {
+                    if (deferredAllocatorReturns[i].fenceValue <= completed)
+                    {
+                        commandAllocatorPool.ReturnAllocator(deferredAllocatorReturns[i].fenceValue, deferredAllocatorReturns[i].allocator);
+                        int last = deferredAllocatorReturns.Count - 1;
+                        if (i < last) deferredAllocatorReturns[i] = deferredAllocatorReturns[last];
+                        deferredAllocatorReturns.RemoveAt(last);
+                    }
+                }
+            }
         }
     }
 }
