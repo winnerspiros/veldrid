@@ -680,6 +680,18 @@ namespace Veldrid.OpenGLBindings
             => p_glNamedBufferData(buffer, size, data, usage);
 
         [UnmanagedFunctionPointer(CallConv)]
+        private delegate void glBufferStorage_t(BufferTarget target, uint size, void* data, BufferStorageFlags flags);
+        private static glBufferStorage_t p_glBufferStorage;
+        public static void glBufferStorage(BufferTarget target, uint size, void* data, BufferStorageFlags flags)
+            => p_glBufferStorage(target, size, data, flags);
+
+        [UnmanagedFunctionPointer(CallConv)]
+        private delegate void glNamedBufferStorage_t(uint buffer, uint size, void* data, BufferStorageFlags flags);
+        private static glNamedBufferStorage_t p_glNamedBufferStorage;
+        public static void glNamedBufferStorage(uint buffer, uint size, void* data, BufferStorageFlags flags)
+            => p_glNamedBufferStorage(buffer, size, data, flags);
+
+        [UnmanagedFunctionPointer(CallConv)]
         private delegate void glTexImage1D_t(
             TextureTarget target,
             int level,
@@ -1872,6 +1884,8 @@ namespace Veldrid.OpenGLBindings
             LoadFunction("glDebugMessageCallback", out p_glDebugMessageCallback);
             LoadFunction("glBufferData", out p_glBufferData);
             LoadFunction("glNamedBufferData", out p_glNamedBufferData);
+            LoadFunction("glBufferStorage", out p_glBufferStorage);
+            LoadFunction("glNamedBufferStorage", out p_glNamedBufferStorage);
             LoadFunction("glTexImage2D", out p_glTexImage2D);
             LoadFunction("glTexImage3D", out p_glTexImage3D);
             LoadFunction("glEnableVertexAttribArray", out p_glEnableVertexAttribArray);

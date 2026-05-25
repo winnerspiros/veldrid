@@ -763,6 +763,16 @@ namespace Veldrid.OpenGL
             var glBuffer = Util.AssertSubtype<DeviceBuffer, OpenGLBuffer>(buffer);
             glBuffer.EnsureResourcesCreated();
 
+            // Fast path: persistent mapped buffer — direct memcpy, no GL calls needed.
+            if (glBuffer.IsPersistentMapped)
+            {
+                System.Runtime.CompilerServices.Unsafe.CopyBlock(
+                    glBuffer.PersistentMappedPtr + bufferOffsetInBytes,
+                    (void*)dataPtr,
+                    sizeInBytes);
+                return;
+            }
+
             if (extensions.ArbDirectStateAccess)
             {
                 glNamedBufferSubData(

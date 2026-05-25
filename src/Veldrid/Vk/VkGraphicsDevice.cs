@@ -116,6 +116,13 @@ namespace Veldrid.Vk
         public bool HasPipelineCreationCacheControl { get; private set; }
 
         /// <summary>
+        ///     Combined driver quirk flags for the current physical device, evaluated at
+        ///     device creation time from the static quirks table. Used to gate feature
+        ///     enablement and present mode selection to avoid known driver issues.
+        /// </summary>
+        internal VkDriverQuirkFlags DriverQuirks { get; private set; }
+
+        /// <summary>
         ///     The Vulkan API version supported by the selected physical device.
         /// </summary>
         internal VkVersion DeviceApiVersion { get; private set; }
@@ -208,10 +215,6 @@ namespace Veldrid.Vk
         private readonly BackendInfoVulkan vulkanInfo;
 
         private const int shared_command_pool_count = 4;
-
-        // Qualcomm/Adreno Vulkan vendor ID (PCI-SIG assigned).
-        // Used to apply Adreno-specific workarounds throughout the Vulkan backend.
-        private const uint VK_VENDOR_ID_QUALCOMM = 0x5143;
 
         // Staging Resources
         // Defaults are intentionally generous: the historical 64 B / 512 B values
@@ -1716,8 +1719,19 @@ namespace Veldrid.Vk
             bool hasPortabilitySubset = false; // VK_KHR_portability_subset (MoltenVK/macOS)
             IntPtr[] activeExtensions = new IntPtr[props.Length];
             uint activeExtensionCount = 0;
-            bool isAndroidAdreno = OperatingSystem.IsAndroid()
-                && physicalDeviceProperties.vendorID == VK_VENDOR_ID_QUALCOMM;
+
+            // Evaluate the driver quirks table against the current device to produce a
+            // combined set of flags. This replaces scattered vendor-ID checks with a
+            // centralised, data-driven approach modelled after Chromium's gpu_driver_bug_list.
+            DriverQuirks = VkDriverQuirks.Evaluate(
+                physicalDeviceProperties.vendorID,
+                physicalDeviceProperties.driverVersion,
+                deviceName);
+
+            // If sync2 was assumed available (Vulkan 1.3 core) but the quirks table says
+            // to disable it, override here before we even look at extensions.
+            if (hasSynchronization2 && (DriverQuirks & VkDriverQuirkFlags.DisableSynchronization2) != 0)
+                hasSynchronization2 = false;
 
             // On Vulkan 1.1+, VK_KHR_maintenance1 is core.
             if (preferStandardClipY && DeviceApiVersion.IsAtLeast(1, 1))
@@ -1781,16 +1795,17 @@ namespace Veldrid.Vk
                     }
                     else if (extensionName == "VK_KHR_push_descriptor")
                     {
-                        if (isAndroidAdreno)
+                        bool blocked = (DriverQuirks & VkDriverQuirkFlags.DisablePushDescriptors) != 0;
+                        if (blocked)
                         {
-                            Debug.WriteLine("[Veldrid] Android Adreno: skipping VK_KHR_push_descriptor at vkCreateDevice (broken non-null function stubs).");
+                            Debug.WriteLine("[Veldrid] Driver quirk: skipping VK_KHR_push_descriptor (DisablePushDescriptors flag set).");
                         }
                         else
                         {
                             activeExtensions[activeExtensionCount++] = (IntPtr)properties[property].extensionName;
                         }
                         requiredInstanceExtensions.Remove(extensionName);
-                        hasPushDescriptors = !isAndroidAdreno;
+                        hasPushDescriptors = !blocked;
                     }
                     else if (extensionName == "VK_KHR_dynamic_rendering")
                     {
@@ -1800,19 +1815,15 @@ namespace Veldrid.Vk
                             // Core in Vulkan 1.3 — enabled via VkPhysicalDeviceDynamicRenderingFeatures
                             // pNext at device creation, not via the extension string.
                             // hasDynamicRendering is already true from the initial IsAtLeast(1,3) check.
-                            // DO NOT add to activeExtensions (redundant for core features; some drivers
-                            // also reject a core extension being listed in ppEnabledExtensionNames).
                         }
-                        else if (isAndroidAdreno)
+                        else if ((DriverQuirks & VkDriverQuirkFlags.DisableDynamicRendering) != 0)
                         {
-                            // Pre-1.3 Adreno: extension function stubs are unreliable on this vendor.
-                            // Disable to prevent PC=0 crashes; fall back to VkRenderPass path.
                             hasDynamicRendering = false;
-                            Debug.WriteLine("[Veldrid] Android Adreno (pre-1.3 driver): skipping VK_KHR_dynamic_rendering (extension stubs unreliable on this vendor).");
+                            Debug.WriteLine("[Veldrid] Driver quirk: skipping VK_KHR_dynamic_rendering extension path (DisableDynamicRendering flag set).");
                         }
                         else
                         {
-                            // Pre-1.3 non-Adreno: opt-in via extension string + pNext feature struct.
+                            // Pre-1.3: opt-in via extension string + pNext feature struct.
                             activeExtensions[activeExtensionCount++] = (IntPtr)properties[property].extensionName;
                             hasDynamicRendering = true;
                         }
@@ -1825,16 +1836,17 @@ namespace Veldrid.Vk
                     }
                     else if (extensionName == "VK_EXT_host_image_copy")
                     {
-                        if (isAndroidAdreno)
+                        bool blocked = (DriverQuirks & VkDriverQuirkFlags.DisableHostImageCopy) != 0;
+                        if (blocked)
                         {
-                            Debug.WriteLine("[Veldrid] Android Adreno: skipping VK_EXT_host_image_copy at vkCreateDevice (broken non-null function stubs).");
+                            Debug.WriteLine("[Veldrid] Driver quirk: skipping VK_EXT_host_image_copy (DisableHostImageCopy flag set).");
                         }
                         else
                         {
                             activeExtensions[activeExtensionCount++] = (IntPtr)properties[property].extensionName;
                         }
                         requiredInstanceExtensions.Remove(extensionName);
-                        hasHostImageCopy = !isAndroidAdreno;
+                        hasHostImageCopy = !blocked;
                     }
                     else if (extensionName == "VK_EXT_descriptor_indexing")
                     {
@@ -1845,29 +1857,31 @@ namespace Veldrid.Vk
                     }
                     else if (extensionName == "VK_KHR_fragment_shading_rate")
                     {
-                        if (isAndroidAdreno)
+                        bool blocked = (DriverQuirks & VkDriverQuirkFlags.DisableFragmentShadingRate) != 0;
+                        if (blocked)
                         {
-                            Debug.WriteLine("[Veldrid] Android Adreno: skipping VK_KHR_fragment_shading_rate at vkCreateDevice (broken non-null function stubs).");
+                            Debug.WriteLine("[Veldrid] Driver quirk: skipping VK_KHR_fragment_shading_rate (DisableFragmentShadingRate flag set).");
                         }
                         else
                         {
                             activeExtensions[activeExtensionCount++] = (IntPtr)properties[property].extensionName;
                         }
                         requiredInstanceExtensions.Remove(extensionName);
-                        hasFragmentShadingRate = !isAndroidAdreno;
+                        hasFragmentShadingRate = !blocked;
                     }
                     else if (extensionName == "VK_EXT_mesh_shader")
                     {
-                        if (isAndroidAdreno)
+                        bool blocked = (DriverQuirks & VkDriverQuirkFlags.DisableMeshShader) != 0;
+                        if (blocked)
                         {
-                            Debug.WriteLine("[Veldrid] Android Adreno: skipping VK_EXT_mesh_shader at vkCreateDevice (broken non-null function stubs).");
+                            Debug.WriteLine("[Veldrid] Driver quirk: skipping VK_EXT_mesh_shader (DisableMeshShader flag set).");
                         }
                         else
                         {
                             activeExtensions[activeExtensionCount++] = (IntPtr)properties[property].extensionName;
                         }
                         requiredInstanceExtensions.Remove(extensionName);
-                        hasMeshShader = !isAndroidAdreno;
+                        hasMeshShader = !blocked;
                     }
                     // VK_EXT_swapchain_maintenance1 (and the promoted KHR variant in
                     // Vulkan 1.4) enables present-mode hot-swap and per-present mode info.
@@ -1900,19 +1914,18 @@ namespace Veldrid.Vk
                         requiredInstanceExtensions.Remove(extensionName);
                         if (DeviceApiVersion.IsAtLeast(1, 3))
                         {
-                            // Core in Vulkan 1.3 — enabled via VkPhysicalDeviceSynchronization2Features
-                            // pNext; no extension string needed.
-                            // hasSynchronization2 is already true from the initial IsAtLeast(1,3) check.
+                            // Core in Vulkan 1.3 — enabled via pNext; no extension string needed.
+                            // hasSynchronization2 was already set by the DriverQuirks early-out
+                            // if DisableSynchronization2 is set; otherwise it remains true.
                         }
-                        else if (isAndroidAdreno)
+                        else if ((DriverQuirks & VkDriverQuirkFlags.DisableSynchronization2) != 0)
                         {
-                            // Pre-1.3 Adreno: extension function stubs unreliable; disable.
                             hasSynchronization2 = false;
-                            Debug.WriteLine("[Veldrid] Android Adreno (pre-1.3 driver): skipping VK_KHR_synchronization2 (extension stubs unreliable on this vendor).");
+                            Debug.WriteLine("[Veldrid] Driver quirk: skipping VK_KHR_synchronization2 (DisableSynchronization2 flag set).");
                         }
                         else
                         {
-                            // Pre-1.3 non-Adreno: opt-in via extension string + pNext feature struct.
+                            // Pre-1.3: opt-in via extension string + pNext feature struct.
                             activeExtensions[activeExtensionCount++] = (IntPtr)properties[property].extensionName;
                             hasSynchronization2 = true;
                         }
@@ -1929,21 +1942,21 @@ namespace Veldrid.Vk
                     }
                     // VK_GOOGLE_display_timing: lets us schedule each present at a specific
                     // vblank target (desiredPresentTime) to minimise the time a rendered
-                    // frame sits in the scanout buffer before it reaches the display. Used
-                    // by Android/Qualcomm drivers (incl. Adreno 7xx) to shave ~0.5–1 frame
-                    // of display-induced latency on FIFO / FIFO_RELAXED present modes.
+                    // frame sits in the scanout buffer before it reaches the display.
+                    // Enables ~0.5–1 frame of latency reduction on FIFO/FIFO_RELAXED modes.
                     else if (extensionName == "VK_GOOGLE_display_timing")
                     {
-                        if (isAndroidAdreno)
+                        bool blocked = (DriverQuirks & VkDriverQuirkFlags.DisableDisplayTiming) != 0;
+                        if (blocked)
                         {
-                            Debug.WriteLine("[Veldrid] Android Adreno: skipping VK_GOOGLE_display_timing at vkCreateDevice (broken non-null function stubs).");
+                            Debug.WriteLine("[Veldrid] Driver quirk: skipping VK_GOOGLE_display_timing (DisableDisplayTiming flag set).");
                         }
                         else
                         {
                             activeExtensions[activeExtensionCount++] = (IntPtr)properties[property].extensionName;
                         }
                         requiredInstanceExtensions.Remove(extensionName);
-                        hasDisplayTiming = !isAndroidAdreno;
+                        hasDisplayTiming = !blocked;
                     }
                     else if (requiredInstanceExtensions.Remove(extensionName)) activeExtensions[activeExtensionCount++] = (IntPtr)properties[property].extensionName;
                 }
@@ -2002,10 +2015,10 @@ namespace Veldrid.Vk
                 deviceCreateInfo.pNext = &dynamicRenderingFeatures;
             }
 
-            // Android Adreno: skip — host image copy is unconditionally disabled on this
-            // vendor (broken non-null stubs for vkCopyMemoryToImageEXT /
-            // vkTransitionImageLayoutEXT); no point activating the feature.
-            if (hasHostImageCopy && !isAndroidAdreno)
+            // VK_EXT_host_image_copy: only chain pNext when the feature will be used.
+            // The quirks table + extension-listing loop already set hasHostImageCopy=false
+            // for devices with broken stubs, so this guard is sufficient.
+            if (hasHostImageCopy)
             {
                 hostImageCopyFeatures = new VkPhysicalDeviceHostImageCopyFeatures();
                 hostImageCopyFeatures.hostImageCopy = true;
@@ -2047,14 +2060,9 @@ namespace Veldrid.Vk
                 deviceCreateInfo.pNext = &pipelineCreationCacheControlFeatures;
             }
 
-            // VK_KHR_fragment_shading_rate: explicitly request pipelineFragmentShadingRate
-            // on non-Adreno devices. Without this pNext chain entry some Android drivers
-            // return a non-null but broken vkCmdSetFragmentShadingRateKHR stub (pc=0x0).
-            //
-            // Android Adreno: skip entirely — the feature is unconditionally disabled on
-            // this vendor (the pNext opt-in does NOT prevent the broken stub there), and
-            // requesting a feature we immediately disable is semantically incorrect.
-            if (hasFragmentShadingRate && !isAndroidAdreno)
+            // VK_KHR_fragment_shading_rate: explicitly request pipelineFragmentShadingRate.
+            // Only chain when the feature will actually be used (quirks may have disabled it).
+            if (hasFragmentShadingRate)
             {
                 fragmentShadingRateFeatures = new VkPhysicalDeviceFragmentShadingRateFeaturesKHR();
                 fragmentShadingRateFeatures.pipelineFragmentShadingRate = true;
@@ -2064,13 +2072,8 @@ namespace Veldrid.Vk
 
             // VK_EXT_mesh_shader: the Vulkan spec requires the meshShader feature to be
             // explicitly enabled via VkPhysicalDeviceMeshShaderFeaturesEXT in pNext before
-            // calling vkCmdDrawMeshTasksEXT.  Without this struct the feature is not
-            // activated and the draw call is a spec violation (validation layers flag it,
-            // and strict drivers may reject it outright).
-            //
-            // Android Adreno: skip — mesh shaders are unconditionally disabled on this
-            // vendor (broken non-null stub); no point activating the feature.
-            if (hasMeshShader && !isAndroidAdreno)
+            // calling vkCmdDrawMeshTasksEXT. Only chain when the feature will be used.
+            if (hasMeshShader)
             {
                 meshShaderFeatures = new VkPhysicalDeviceMeshShaderFeaturesEXT();
                 meshShaderFeatures.meshShader = true;
@@ -2141,35 +2144,24 @@ namespace Veldrid.Vk
                                   && DeviceApi.vkCmdPushDescriptorSetKHR_ptr.Value != null;
             }
 
-            // Android Adreno: unconditionally disable push descriptors.
-            //
-            // vkCmdPushDescriptorSetKHR follows the same broken-stub pattern observed
-            // for vkCmdBeginRendering/vkCmdEndRendering on Android Adreno drivers:
-            // vkGetDeviceProcAddr returns a non-null address that internally branches
-            // to PC=0 (SIGSEGV, SI_TKILL) on the first real invocation.  The null-
-            // pointer guard (HasPushDescriptors set above) cannot detect these stubs
-            // because the address is non-null.  vkCmdPushDescriptorSetKHR is called on
-            // EVERY draw call (flushNewResourceSets → pushDescriptorSet), so the crash
-            // happens within 2 s of Vulkan initialisation, consistent with the instant
-            // crash observed on Samsung Galaxy S23 Ultra / Snapdragon 8 Gen 2 (Adreno
-            // 740) running Android 16 BP2A.250605.031.A3.
-            //
-            // The safe fallback is regular vkCmdBindDescriptorSets, which uses only core
-            // Vulkan 1.0 entry points that are always reliable.
-            if (isAndroidAdreno && HasPushDescriptors)
+            // Push descriptors: if the quirks table said to disable, the extension wasn't
+            // added to activeExtensions so hasPushDescriptors is already false. This is
+            // defense-in-depth: catch the case where hasPushDescriptors is true but the
+            // device has broken stubs (shouldn't happen with the new quirks flow, but safe).
+            if ((DriverQuirks & VkDriverQuirkFlags.DisablePushDescriptors) != 0 && HasPushDescriptors)
             {
                 HasPushDescriptors = false;
-                Debug.WriteLine("[Veldrid] Android Adreno: push descriptors unconditionally disabled; using vkCmdBindDescriptorSets fallback.");
+                Debug.WriteLine("[Veldrid] Driver quirk: push descriptors force-disabled post-create (HasBrokenFunctionStubs).");
             }
 
             // VK_KHR_dynamic_rendering: validate that the actual function pointers were
             // loaded by vkGetDeviceProcAddr after enabling the feature at device creation.
             //
-            // Root cause of the prior Adreno crashes: the feature pNext chain was skipped
-            // for isAndroidAdreno, so the driver never activated the feature and
-            // vkGetDeviceProcAddr returned null (or a null-stub) for the entry points.
-            // Now that we chain VkPhysicalDeviceDynamicRenderingFeatures on all conformant
-            // 1.3 devices (including Adreno), the function pointers are properly initialized.
+            // Root cause of the prior Adreno crashes: the feature pNext chain was skipped,
+            // so the driver never activated the feature and vkGetDeviceProcAddr returned
+            // null (or a null-stub) for the entry points. Now that we chain
+            // VkPhysicalDeviceDynamicRenderingFeatures on all conformant 1.3 devices
+            // (including Adreno), the function pointers are properly initialized.
             //
             // Dispatch flags set here:
             //   UseKhrDynamicRendering = true  → vkCmdBeginRenderingKHR is used for begin
@@ -2243,10 +2235,10 @@ namespace Veldrid.Vk
             // Android 16 BP2A.250605.031.A3).
             if (hasHostImageCopy)
             {
-                if (isAndroidAdreno)
+                if ((DriverQuirks & VkDriverQuirkFlags.DisableHostImageCopy) != 0)
                 {
                     HasHostImageCopy = false;
-                    Debug.WriteLine("[Veldrid] Android Adreno: host image copy unconditionally disabled; vkCopyMemoryToImageEXT stub is unreliable.");
+                    Debug.WriteLine("[Veldrid] Driver quirk: host image copy force-disabled post-create.");
                 }
                 else
                 {
@@ -2277,10 +2269,10 @@ namespace Veldrid.Vk
             // driver that lists the extension without providing a working entry point).
             if (hasFragmentShadingRate)
             {
-                if (isAndroidAdreno)
+                if ((DriverQuirks & VkDriverQuirkFlags.DisableFragmentShadingRate) != 0)
                 {
                     HasFragmentShadingRate = false;
-                    Debug.WriteLine("[Veldrid] Android Adreno: fragment shading rate unconditionally disabled; vkCmdSetFragmentShadingRateKHR stub is unreliable.");
+                    Debug.WriteLine("[Veldrid] Driver quirk: fragment shading rate force-disabled post-create.");
                 }
                 else
                 {
@@ -2301,10 +2293,10 @@ namespace Veldrid.Vk
             // dynamic rendering, sync2, fragment shading rate, and push descriptors.
             if (hasMeshShader)
             {
-                if (isAndroidAdreno)
+                if ((DriverQuirks & VkDriverQuirkFlags.DisableMeshShader) != 0)
                 {
                     HasMeshShader = false;
-                    Debug.WriteLine("[Veldrid] Android Adreno: mesh shader unconditionally disabled; vkCmdDrawMeshTasksEXT stub is unreliable.");
+                    Debug.WriteLine("[Veldrid] Driver quirk: mesh shader force-disabled post-create.");
                 }
                 else
                 {
@@ -2356,15 +2348,19 @@ namespace Veldrid.Vk
             // The null-pointer guard alone cannot detect these stubs; unconditional
             // disable on Adreno is the only safe policy.
             //
-            // Non-Adreno: some drivers list the extension but vkGetDeviceProcAddr
+            // Android Mali: unconditionally disable.  The extension is unreliable or
+            // only partially implemented on Mali Valhall drivers. Calling
+            // vkGetRefreshCycleDurationGOOGLE may return garbage values or hang.
+            //
+            // Non-Adreno/Mali: some drivers list the extension but vkGetDeviceProcAddr
             // returns null for its functions (observed on pre-release Android images).
             // Guard here so initDisplayTiming() doesn't crash through a null pointer.
             if (hasDisplayTiming)
             {
-                if (isAndroidAdreno)
+                if ((DriverQuirks & VkDriverQuirkFlags.DisableDisplayTiming) != 0)
                 {
                     HasDisplayTiming = false;
-                    Debug.WriteLine("[Veldrid] Android Adreno: display timing unconditionally disabled; vkGetRefreshCycleDurationGOOGLE stub is unreliable.");
+                    Debug.WriteLine("[Veldrid] Driver quirk: display timing force-disabled post-create.");
                 }
                 else
                 {

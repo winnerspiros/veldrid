@@ -918,7 +918,7 @@ namespace Veldrid.D3D11
         {
             var list = compute ? boundComputeUavBuffers : boundOmuavBuffers;
 
-            for (int i = 0; i < list.Count; i++)
+            for (int i = list.Count - 1; i >= 0; i--)
             {
                 if (list[i].Item1 == buffer)
                 {
@@ -928,8 +928,11 @@ namespace Veldrid.D3D11
                     else
                         DeviceContext.OMUnsetUnorderedAccessView((uint)slot);
 
-                    list.RemoveAt(i);
-                    i -= 1;
+                    // Swap-remove: O(1) instead of O(n) RemoveAt shift.
+                    int last = list.Count - 1;
+                    if (i < last)
+                        list[i] = list[last];
+                    list.RemoveAt(last);
                 }
             }
         }

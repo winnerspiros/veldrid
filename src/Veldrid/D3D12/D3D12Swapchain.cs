@@ -89,7 +89,7 @@ namespace Veldrid.D3D12
             using (var factory5 = gd.DxgiFactory.QueryInterfaceOrNull<IDXGIFactory5>())
                 canTear = factory5?.PresentAllowTearing == true;
 
-            var flags = SwapChainFlags.AllowModeSwitch;
+            var flags = SwapChainFlags.AllowModeSwitch | SwapChainFlags.FrameLatencyWaitableObject;
 
             if (canTear)
                 flags |= SwapChainFlags.AllowTearing;
@@ -113,6 +113,12 @@ namespace Veldrid.D3D12
             {
                 DxgiSwapChain = swapChain1.QueryInterface<IDXGISwapChain3>();
             }
+
+            // Set maximum frame latency to 1 for lowest input-to-display latency.
+            // With flip-discard + frame latency waitable, DXGI ensures we never queue
+            // more than 1 frame ahead.
+            using (var swapChain2 = DxgiSwapChain.QueryInterfaceOrNull<IDXGISwapChain2>())
+                if (swapChain2 != null) swapChain2.MaximumFrameLatency = 1;
 
             gd.DxgiFactory.MakeWindowAssociation(win32Source.Hwnd, WindowAssociationFlags.IgnoreAltEnter);
 
