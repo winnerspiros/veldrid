@@ -617,7 +617,7 @@ namespace Veldrid.Vk
             }
             CheckResult(result);
 
-            var presentMode = choosePresentMode(presentModes, syncToVBlank, allowTearing);
+            var presentMode = choosePresentMode(presentModes, syncToVBlank, allowTearing, gd.DriverQuirks);
 
             // VK_EXT_swapchain_maintenance1: query the compatibility set for the chosen
             // initial present mode. Modes in this set can be hot-swapped per-present
@@ -856,65 +856,52 @@ namespace Veldrid.Vk
         // Pure helper: maps (sync, tearing, available modes) → chosen VkPresentModeKHR.
         // Kept in sync with the create-time logic so hot-swap chooses the same mode the
         // recreate path would.
-        private static VkPresentModeKHR choosePresentMode(VkPresentModeKHR[] presentModes, bool syncToVBlank, bool allowTearing)
+        private static VkPresentModeKHR choosePresentMode(VkPresentModeKHR[] presentModes, bool syncToVBlank, bool allowTearing, VkDriverQuirkFlags quirks)
         {
+            bool blockImmediate = (quirks & VkDriverQuirkFlags.DisableImmediatePresentMode) != 0;
+            bool blockMailbox = (quirks & VkDriverQuirkFlags.DisableMailboxPresentMode) != 0;
+
             if (syncToVBlank)
             {
-                // Under vsync, prefer FIFO_RELAXED → FIFO. We deliberately do *not* prefer
-                // MAILBOX even though it would replace a queued frame with a newer one:
+                // Under vsync, the priority ladder is:
+                //   1. MAILBOX (lowest latency under vsync: always shows most recent frame)
+                //      — but only if the driver handles it without stalls.
+                //   2. FIFO_RELAXED (late frames tear once then recover, lower latency than FIFO)
+                //   3. FIFO (mandatory per spec, universal fallback)
                 //
-                //   • Qualcomm Adreno (all 7xx-series drivers tested, including 512.676.73)
-                //     stall vkAcquireNextImageKHR / gd.DeviceApi.vkQueuePresentKHR under submission
-                //     pressure (texture-upload bursts, first-frame pipeline compilation),
-                //     producing ANR-style black screens. This is architectural, not a
-                //     driver-version-specific bug: MAILBOX requires the driver to retire
-                //     the oldest queued image when a newer one arrives, and Adreno's
-                //     internal image manager blocks the caller while it does so.
-                //
-                //   • On 120 Hz displays rendering at ~120 fps, MAILBOX latency ≈ FIFO
-                //     latency. The only scenario where it wins is render-fps >> refresh-hz
-                //     (e.g. 240 fps → 120 Hz), which is uncommon on mobile.
-                //
-                //   • VK_GOOGLE_display_timing (active when HasDisplayTiming is true)
-                //     closes the remaining vsync latency gap by targeting the optimal
-                //     vblank slot per-present, without MAILBOX's stall risk.
-                //
-                //   • Khronos guidance, Google's Android Vulkan samples, and ANGLE all
-                //     default to FIFO on Android for the same reasons.
-                //
-                // FIFO_RELAXED gives the lowest-latency tear-free option that's broadly
-                // safe; FIFO is mandatory per spec and is the universal fallback.
+                // MAILBOX is blocked on drivers known to stall under submission pressure
+                // (e.g. Adreno 7xx: architectural issue where the image manager blocks the
+                // caller while retiring the oldest queued image). On those devices,
+                // VK_GOOGLE_display_timing with FIFO provides comparable latency without risk.
+                if (!blockMailbox && Array.IndexOf(presentModes, VkPresentModeKHR.Mailbox) >= 0)
+                    return VkPresentModeKHR.Mailbox;
                 if (Array.IndexOf(presentModes, VkPresentModeKHR.FifoRelaxed) >= 0)
                     return VkPresentModeKHR.FifoRelaxed;
                 return VkPresentModeKHR.Fifo;
             }
 
-            if (allowTearing && Array.IndexOf(presentModes, VkPresentModeKHR.Immediate) >= 0)
-                return VkPresentModeKHR.Immediate; // Lowest latency; tearing is acceptable.
+            // Non-vsync: priority is lowest latency.
+            //   1. IMMEDIATE (present ASAP, lowest latency, tearing acceptable or irrelevant)
+            //   2. MAILBOX (low latency without tearing, but higher than IMMEDIATE)
+            //   3. FIFO_RELAXED (best-effort tear-free; late frames scan out immediately)
+            //   4. FIFO (last resort)
+            //
+            // Each mode is gated by its quirk flag so drivers with known issues skip it.
 
-            // On Android, avoid MAILBOX even in non-vsync mode: Adreno (7xx-series) drivers
-            // stall vkAcquireNextImageKHR / gd.DeviceApi.vkQueuePresentKHR indefinitely under heavy
-            // submission pressure (texture-upload bursts, first-frame pipeline compilation)
-            // regardless of the syncToVBlank setting, producing ANR-style black screens.
-            // When vsync is off, prefer IMMEDIATE for true uncapped rendering: it presents
-            // without waiting for a vblank boundary, so a 25 ms frame on a 120 Hz display
-            // isn't forced to the next vblank slot (avoiding the every-3rd-vblank ~40 fps
-            // drop that FIFO_RELAXED causes in that scenario).
-            // IMMEDIATE does not exhibit the same submission-pressure stall as MAILBOX.
-            // FIFO_RELAXED is the best-effort fallback; FIFO is the mandatory-per-spec last resort.
-            if (OperatingSystem.IsAndroid())
-            {
-                if (!syncToVBlank && Array.IndexOf(presentModes, VkPresentModeKHR.Immediate) >= 0)
-                    return VkPresentModeKHR.Immediate;
-                if (Array.IndexOf(presentModes, VkPresentModeKHR.FifoRelaxed) >= 0)
-                    return VkPresentModeKHR.FifoRelaxed;
-                return VkPresentModeKHR.Fifo;
-            }
+            if (allowTearing && !blockImmediate && Array.IndexOf(presentModes, VkPresentModeKHR.Immediate) >= 0)
+                return VkPresentModeKHR.Immediate; // Tearing acceptable → lowest latency.
 
-            if (Array.IndexOf(presentModes, VkPresentModeKHR.Mailbox) >= 0)
+            if (!blockImmediate && !syncToVBlank && Array.IndexOf(presentModes, VkPresentModeKHR.Immediate) >= 0)
+                return VkPresentModeKHR.Immediate; // Uncapped rendering without tearing preference.
+
+            if (!blockMailbox && Array.IndexOf(presentModes, VkPresentModeKHR.Mailbox) >= 0)
                 return VkPresentModeKHR.Mailbox; // Low latency without tearing.
-            if (Array.IndexOf(presentModes, VkPresentModeKHR.Immediate) >= 0)
-                return VkPresentModeKHR.Immediate; // Fallback: lower latency than FIFO.
+
+            if (Array.IndexOf(presentModes, VkPresentModeKHR.FifoRelaxed) >= 0)
+                return VkPresentModeKHR.FifoRelaxed;
+
+            if (!blockImmediate && Array.IndexOf(presentModes, VkPresentModeKHR.Immediate) >= 0)
+                return VkPresentModeKHR.Immediate; // Last resort before FIFO (tearing < stalling).
 
             return VkPresentModeKHR.Fifo;
         }
@@ -976,7 +963,7 @@ namespace Veldrid.Vk
 
             // Re-query surface-supported modes is expensive; the compat set is itself
             // already a subset of supported, so it's also the candidate universe.
-            var desired = choosePresentMode(compatiblePresentModes, syncToVBlankCandidate, allowTearingCandidate);
+            var desired = choosePresentMode(compatiblePresentModes, syncToVBlankCandidate, allowTearingCandidate, gd.DriverQuirks);
             if (Array.IndexOf(compatiblePresentModes, desired) < 0)
                 return false;
 
