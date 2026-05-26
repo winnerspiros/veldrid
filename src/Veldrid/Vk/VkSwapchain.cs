@@ -77,23 +77,29 @@ namespace Veldrid.Vk
         }
 
         private bool allowTearing;
+        private bool? newAllowTearing;
 
         public bool AllowTearing
         {
-            get => allowTearing;
+            get => newAllowTearing ?? allowTearing;
             set
             {
-                if (allowTearing == value)
+                if (allowTearing == value && newAllowTearing == null)
                     return;
 
+                // Try a hot-swap (no swapchain rebuild) when VK_EXT_swapchain_maintenance1
+                // is available and the new mode is in the create-time compatibility set.
                 if (tryHotSwapPresentMode(syncToVBlank, value))
                 {
                     allowTearing = value;
+                    newAllowTearing = null;
                     return;
                 }
 
-                allowTearing = value;
-                recreateAndReacquire(framebuffer.Width, framebuffer.Height);
+                // Hot-swap unavailable: defer to the AcquireNextImage recreate path.
+                // Re-toggling back to the live value clears any pending change instead of
+                // queuing a redundant recreate.
+                newAllowTearing = allowTearing != value ? value : (bool?)null;
             }
         }
 
@@ -312,10 +318,18 @@ namespace Veldrid.Vk
         // wait-semaphore in that case.
         public bool AcquireNextImage()
         {
-            if (newSyncToVBlank != null)
+            if (newSyncToVBlank != null || newAllowTearing != null)
             {
-                syncToVBlank = newSyncToVBlank.Value;
-                newSyncToVBlank = null;
+                if (newSyncToVBlank != null)
+                {
+                    syncToVBlank = newSyncToVBlank.Value;
+                    newSyncToVBlank = null;
+                }
+                if (newAllowTearing != null)
+                {
+                    allowTearing = newAllowTearing.Value;
+                    newAllowTearing = null;
+                }
                 recreateAndReacquire(framebuffer.Width, framebuffer.Height);
                 return false;
             }

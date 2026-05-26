@@ -2328,7 +2328,9 @@ namespace Veldrid.Vk
                 else
                 {
                     HasSynchronization2 = false;
-                    Debug.WriteLine("[Veldrid] VK_KHR_synchronization2: extension listed but neither vkQueueSubmit2 nor vkQueueSubmit2KHR is available — disabled.");
+                    Debug.WriteLine("[Veldrid] VK_KHR_synchronization2: extension listed but neither vkQueueSubmit2 nor vkQueueSubmit2KHR function pointer is available — falling back to legacy vkQueueSubmit. " +
+                        "This is a known issue on Adreno 7xx (Qualcomm Vulkan 1.3) where the driver reports synchronization2 support but provides null entry points. " +
+                        "The fallback path is functionally correct; no action required.");
                 }
             }
 
