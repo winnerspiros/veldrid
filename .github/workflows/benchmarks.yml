@@ -47,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ github.event.inputs.backend == '' || github.event.inputs.backend == 'vulkan' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -103,7 +103,7 @@ jobs:
     runs-on: windows-latest
     if: ${{ github.event.inputs.backend == '' || github.event.inputs.backend == 'd3d11-warp' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -151,7 +151,7 @@ jobs:
     runs-on: windows-latest
     if: ${{ github.event.inputs.backend == '' || github.event.inputs.backend == 'd3d12-warp' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -196,7 +196,7 @@ jobs:
     runs-on: macos-latest
     if: ${{ github.event.inputs.backend == '' || github.event.inputs.backend == 'metal' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
