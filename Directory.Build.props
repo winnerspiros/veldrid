@@ -29,7 +29,7 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <NerdbankGitVersioningVersion>3.9.50</NerdbankGitVersioningVersion>
+    <NerdbankGitVersioningVersion>3.10.91</NerdbankGitVersioningVersion>
   </PropertyGroup>
 
   <ItemGroup>
